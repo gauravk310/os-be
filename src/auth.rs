@@ -11,13 +11,16 @@ use mongodb::{bson::doc, Collection};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    AuthResponse, CreateHostRequest, ErrorResponse, Lobby, LoginRequest, Role, SignupRequest,
-    User, UserPublic,
+    AuthResponse, CreateHostRequest, ErrorResponse, ImageRecord, Lobby, LoginRequest, Role,
+    SignupRequest, User, UserPublic,
 };
+use crate::storage::CloudinaryStorage;
 
 pub struct AppState {
     pub users: Collection<User>,
     pub lobbies: Collection<Lobby>,
+    pub images: Collection<ImageRecord>,
+    pub cloudinary: Option<CloudinaryStorage>,
     pub jwt_secret: String,
 }
 

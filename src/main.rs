@@ -1,6 +1,7 @@
 mod auth;
 mod lobby;
 mod models;
+mod storage;
 
 use std::sync::Arc;
 
@@ -12,7 +13,8 @@ use mongodb::{bson::doc, options::IndexOptions, Client, IndexModel};
 use serde::Serialize;
 
 use crate::auth::AppState;
-use crate::models::{Lobby, User};
+use crate::models::{ImageRecord, Lobby, User};
+use crate::storage::CloudinaryStorage;
 
 #[derive(Serialize)]
 struct HelloResponse {
@@ -42,6 +44,7 @@ async fn main() {
         .unwrap_or_else(|| client.database("qa"));
     let users = db.collection::<User>("users");
     let lobbies = db.collection::<Lobby>("lobbies");
+    let images = db.collection::<ImageRecord>("images");
 
     let email_index = IndexModel::builder()
         .keys(doc! { "email": 1 })
@@ -52,9 +55,16 @@ async fn main() {
         .await
         .expect("failed to create unique email index");
 
+    let cloudinary = CloudinaryStorage::from_env();
+    if cloudinary.is_none() {
+        eprintln!("Warning: Cloudinary environment variables not set; image upload/signed-url endpoints will return 503.");
+    }
+
     let state = Arc::new(AppState {
         users,
         lobbies,
+        images,
+        cloudinary,
         jwt_secret,
     });
 
@@ -68,6 +78,8 @@ async fn main() {
             "/api/lobbies",
             get(lobby::list_lobbies).post(lobby::create_lobby),
         )
+        .route("/api/images/upload", post(storage::upload_image))
+        .route("/api/images/signed-url", get(storage::get_signed_url))
         .with_state(state);
 
     let port = std::env::var("PORT").unwrap_or_else(|_| "3000".into());
