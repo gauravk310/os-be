@@ -11,25 +11,39 @@ pub enum Role {
     Player,
 }
 
-/// MongoDB User schema with email, password (hashed), name, and role.
+/// MongoDB User schema with email, password (hashed), name, phone, and role.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
     pub id: Option<ObjectId>,
     pub name: String,
     pub email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
     pub password: String,
     #[serde(default)]
     pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct SignupRequest {
     pub name: String,
     pub email: String,
+    #[serde(default)]
+    pub phone: Option<String>,
     pub password: String,
     #[serde(default)]
     pub role: Option<Role>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateHostRequest {
+    pub name: String,
+    pub phone: String,
+    pub email: String,
+    pub password: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +57,8 @@ pub struct UserPublic {
     pub id: String,
     pub name: String,
     pub email: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
     pub role: Role,
 }
 
@@ -52,6 +68,7 @@ impl From<User> for UserPublic {
             id: user.id.map(|id| id.to_hex()).unwrap_or_default(),
             name: user.name,
             email: user.email,
+            phone: user.phone,
             role: user.role,
         }
     }

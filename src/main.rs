@@ -57,6 +57,7 @@ async fn main() {
         .route("/api/signup", post(auth::signup))
         .route("/api/login", post(auth::login))
         .route("/api/me", get(auth::me))
+        .route("/api/hosts", get(auth::list_hosts).post(auth::create_host))
         .with_state(state);
 
     let port = std::env::var("PORT").unwrap_or_else(|_| "3000".into());

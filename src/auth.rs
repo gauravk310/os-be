@@ -11,7 +11,8 @@ use mongodb::{bson::doc, Collection};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    AuthResponse, ErrorResponse, LoginRequest, Role, SignupRequest, User, UserPublic,
+    AuthResponse, CreateHostRequest, ErrorResponse, LoginRequest, Role, SignupRequest, User,
+    UserPublic,
 };
 
 pub struct AppState {
@@ -93,12 +94,19 @@ pub async fn signup(
     let hashed_password = bcrypt::hash(&password, bcrypt::DEFAULT_COST)
         .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("Hash error: {e}")))?;
 
+    let phone = payload
+        .phone
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+
     let mut new_user = User {
         id: None,
         name,
         email,
+        phone,
         password: hashed_password,
         role: payload.role.unwrap_or_default(),
+        created_by: None,
     };
 
     let insert_res = state
@@ -162,11 +170,10 @@ pub async fn login(
     }))
 }
 
-/// GET /api/me
-pub async fn me(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-) -> Result<Json<UserPublic>, (StatusCode, Json<ErrorResponse>)> {
+async fn authenticate_user(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<User, (StatusCode, Json<ErrorResponse>)> {
     let auth_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|val| val.to_str().ok())
@@ -183,12 +190,132 @@ pub async fn me(
     )
     .map_err(|_| error_json(StatusCode::UNAUTHORIZED, "Invalid or expired token"))?;
 
-    let user = state
+    state
         .users
         .find_one(doc! { "email": &token_data.claims.email })
         .await
         .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
-        .ok_or_else(|| error_json(StatusCode::UNAUTHORIZED, "User not found"))?;
+        .ok_or_else(|| error_json(StatusCode::UNAUTHORIZED, "User not found"))
+}
 
+/// GET /api/me
+pub async fn me(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<UserPublic>, (StatusCode, Json<ErrorResponse>)> {
+    let user = authenticate_user(&state, &headers).await?;
     Ok(Json(UserPublic::from(user)))
+}
+
+/// GET /api/hosts
+pub async fn list_hosts(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<UserPublic>>, (StatusCode, Json<ErrorResponse>)> {
+    let user = authenticate_user(&state, &headers).await?;
+    if user.role != Role::Organizer && user.role != Role::Superadmin {
+        return Err(error_json(
+            StatusCode::FORBIDDEN,
+            "Only organizers can view hosts",
+        ));
+    }
+
+    let filter = if user.role == Role::Superadmin {
+        doc! { "role": "host" }
+    } else {
+        let organizer_id = user.id.map(|id| id.to_hex()).unwrap_or_default();
+        doc! { "role": "host", "created_by": organizer_id }
+    };
+
+    let mut cursor = state
+        .users
+        .find(filter)
+        .await
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    let mut hosts = Vec::new();
+    while cursor
+        .advance()
+        .await
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+    {
+        let host = cursor
+            .deserialize_current()
+            .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+        hosts.push(UserPublic::from(host));
+    }
+
+    Ok(Json(hosts))
+}
+
+/// POST /api/hosts
+pub async fn create_host(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateHostRequest>,
+) -> Result<(StatusCode, Json<UserPublic>), (StatusCode, Json<ErrorResponse>)> {
+    let organizer = authenticate_user(&state, &headers).await?;
+    if organizer.role != Role::Organizer && organizer.role != Role::Superadmin {
+        return Err(error_json(
+            StatusCode::FORBIDDEN,
+            "Only organizers can create hosts",
+        ));
+    }
+
+    let name = payload.name.trim().to_string();
+    let phone = payload.phone.trim().to_string();
+    let email = payload.email.trim().to_lowercase();
+    let password = payload.password;
+
+    if name.is_empty() {
+        return Err(error_json(StatusCode::BAD_REQUEST, "Name is required"));
+    }
+    if phone.is_empty() {
+        return Err(error_json(StatusCode::BAD_REQUEST, "Phone is required"));
+    }
+    if email.is_empty() || !email.contains('@') {
+        return Err(error_json(StatusCode::BAD_REQUEST, "Valid email is required"));
+    }
+    if password.len() < 6 {
+        return Err(error_json(
+            StatusCode::BAD_REQUEST,
+            "Password must be at least 6 characters",
+        ));
+    }
+
+    let existing = state
+        .users
+        .find_one(doc! { "email": &email })
+        .await
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    if existing.is_some() {
+        return Err(error_json(
+            StatusCode::CONFLICT,
+            "An account with this email already exists",
+        ));
+    }
+
+    let hashed_password = bcrypt::hash(&password, bcrypt::DEFAULT_COST)
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("Hash error: {e}")))?;
+
+    let mut new_host = User {
+        id: None,
+        name,
+        email,
+        phone: Some(phone),
+        password: hashed_password,
+        role: Role::Host,
+        created_by: organizer.id.map(|id| id.to_hex()),
+    };
+
+    let insert_res = state
+        .users
+        .insert_one(&new_host)
+        .await
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    new_host.id = insert_res.inserted_id.as_object_id();
+
+    Ok((StatusCode::CREATED, Json(UserPublic::from(new_host))))
 }
