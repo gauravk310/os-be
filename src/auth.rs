@@ -11,12 +11,13 @@ use mongodb::{bson::doc, Collection};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    AuthResponse, CreateHostRequest, ErrorResponse, LoginRequest, Role, SignupRequest, User,
-    UserPublic,
+    AuthResponse, CreateHostRequest, ErrorResponse, Lobby, LoginRequest, Role, SignupRequest,
+    User, UserPublic,
 };
 
 pub struct AppState {
     pub users: Collection<User>,
+    pub lobbies: Collection<Lobby>,
     pub jwt_secret: String,
 }
 
@@ -30,7 +31,10 @@ struct Claims {
     exp: usize,
 }
 
-fn error_json(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<ErrorResponse>) {
+pub(crate) fn error_json(
+    status: StatusCode,
+    msg: impl Into<String>,
+) -> (StatusCode, Json<ErrorResponse>) {
     (status, Json(ErrorResponse { error: msg.into() }))
 }
 
@@ -170,7 +174,7 @@ pub async fn login(
     }))
 }
 
-async fn authenticate_user(
+pub(crate) async fn authenticate_user(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<User, (StatusCode, Json<ErrorResponse>)> {

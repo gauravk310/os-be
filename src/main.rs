@@ -1,4 +1,5 @@
 mod auth;
+mod lobby;
 mod models;
 
 use std::sync::Arc;
@@ -11,7 +12,7 @@ use mongodb::{bson::doc, options::IndexOptions, Client, IndexModel};
 use serde::Serialize;
 
 use crate::auth::AppState;
-use crate::models::User;
+use crate::models::{Lobby, User};
 
 #[derive(Serialize)]
 struct HelloResponse {
@@ -40,6 +41,7 @@ async fn main() {
         .default_database()
         .unwrap_or_else(|| client.database("qa"));
     let users = db.collection::<User>("users");
+    let lobbies = db.collection::<Lobby>("lobbies");
 
     let email_index = IndexModel::builder()
         .keys(doc! { "email": 1 })
@@ -50,7 +52,11 @@ async fn main() {
         .await
         .expect("failed to create unique email index");
 
-    let state = Arc::new(AppState { users, jwt_secret });
+    let state = Arc::new(AppState {
+        users,
+        lobbies,
+        jwt_secret,
+    });
 
     let app = Router::new()
         .route("/hello", get(hello))
@@ -58,6 +64,10 @@ async fn main() {
         .route("/api/login", post(auth::login))
         .route("/api/me", get(auth::me))
         .route("/api/hosts", get(auth::list_hosts).post(auth::create_host))
+        .route(
+            "/api/lobbies",
+            get(lobby::list_lobbies).post(lobby::create_lobby),
+        )
         .with_state(state);
 
     let port = std::env::var("PORT").unwrap_or_else(|_| "3000".into());
