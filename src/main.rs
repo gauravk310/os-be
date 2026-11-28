@@ -16,7 +16,7 @@ use serde::Serialize;
 use crate::handlers::{lobby, storage};
 use crate::models::{ImageRecord, Lobby, Organization, User};
 use crate::state::AppState;
-use crate::utils::{cors_layer_from_env, CloudinaryStorage};
+use crate::utils::{cors_layer_from_env, http_trace_layer, init_logger, CloudinaryStorage};
 
 #[derive(Serialize)]
 struct HelloResponse {
@@ -32,6 +32,7 @@ async fn hello() -> Json<HelloResponse> {
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
+    init_logger();
 
     let mongo_uri = std::env::var("MONGODB_URI").expect("MONGODB_URI must be set in .env");
     let jwt_secret =
@@ -60,7 +61,7 @@ async fn main() {
 
     let cloudinary = CloudinaryStorage::from_env();
     if cloudinary.is_none() {
-        eprintln!("Warning: Cloudinary environment variables not set; image upload/signed-url endpoints will return 503.");
+        tracing::warn!("Cloudinary environment variables not set; image upload/signed-url endpoints will return 503.");
     }
 
     let state = Arc::new(AppState {
@@ -88,9 +89,15 @@ async fn main() {
             "/api/lobbies/:id",
             get(lobby::get_lobby).patch(lobby::update_lobby),
         )
+        .route("/api/public/lobbies/:id", get(lobby::get_public_lobby))
+        .route(
+            "/api/public/lobbies/:id/register",
+            post(lobby::public_register_team),
+        )
         .route("/api/images/upload", post(storage::upload_image))
         .route("/api/images/signed-url", get(storage::get_signed_url))
         .layer(cors_layer_from_env())
+        .layer(http_trace_layer())
         .with_state(state);
 
     let port = std::env::var("PORT").unwrap_or_else(|_| "3000".into());
@@ -99,7 +106,7 @@ async fn main() {
         .await
         .expect("failed to bind TCP listener");
 
-    println!("Server listening on http://{addr}");
+    tracing::info!("Server listening on http://{addr}");
 
     axum::serve(listener, app)
         .await

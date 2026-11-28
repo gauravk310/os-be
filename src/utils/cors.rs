@@ -9,7 +9,7 @@ pub fn cors_layer_from_env() -> CorsLayer {
 
     let allow_origin = if trimmed.is_empty() || trimmed == "*" {
         if trimmed.is_empty() {
-            eprintln!("Warning: CORS_ALLOWED_ORIGINS not set; allowing any origin.");
+            tracing::warn!("CORS_ALLOWED_ORIGINS not set; allowing any origin.");
         }
         AllowOrigin::any()
     } else {

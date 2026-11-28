@@ -1,17 +1,20 @@
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
-    extract::{Path, State},
+    extract::{Multipart, Path, State},
     http::{HeaderMap, StatusCode},
     Json,
 };
 use mongodb::bson::{doc, oid::ObjectId, to_bson};
+use uuid::Uuid;
 
 use crate::auth::authenticate_user;
-use crate::models::lobby::UpdateLobbyRequest;
-use crate::models::{CreateLobbyRequest, ErrorResponse, Lobby, LobbyPublic, Role};
+use crate::models::lobby::{LobbyMode, SlotStatus, TeamEntry, UpdateLobbyRequest};
+use crate::models::{CreateLobbyRequest, ErrorResponse, ImageRecord, Lobby, LobbyPublic, Role};
 use crate::state::AppState;
-use crate::utils::error_json;
+use crate::utils::{error_json, extension_for_image};
 
 /// GET /api/lobbies
 pub async fn list_lobbies(
@@ -276,4 +279,211 @@ pub async fn update_lobby(
         .ok_or_else(|| error_json(StatusCode::NOT_FOUND, "Lobby not found"))?;
 
     Ok(Json(LobbyPublic::from(updated)))
+}
+
+const MAX_PUBLIC_PROOF_BYTES: usize = 10 * 1024 * 1024;
+
+/// GET /api/public/lobbies/:id
+/// Public endpoint for players opening the registration link.
+pub async fn get_public_lobby(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<LobbyPublic>, (StatusCode, Json<ErrorResponse>)> {
+    let oid = ObjectId::parse_str(&id)
+        .map_err(|_| error_json(StatusCode::BAD_REQUEST, "Invalid lobby id"))?;
+
+    let lobby = state
+        .lobbies
+        .find_one(doc! { "_id": oid })
+        .await
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+        .ok_or_else(|| error_json(StatusCode::NOT_FOUND, "Lobby not found"))?;
+
+    Ok(Json(LobbyPublic::from(lobby)))
+}
+
+/// POST /api/public/lobbies/:id/register
+/// Public multipart endpoint for players to register their team & upload payment receipt.
+pub async fn public_register_team(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    mut multipart: Multipart,
+) -> Result<(StatusCode, Json<TeamEntry>), (StatusCode, Json<ErrorResponse>)> {
+    let oid = ObjectId::parse_str(&id)
+        .map_err(|_| error_json(StatusCode::BAD_REQUEST, "Invalid lobby id"))?;
+
+    let lobby = state
+        .lobbies
+        .find_one(doc! { "_id": oid })
+        .await
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+        .ok_or_else(|| error_json(StatusCode::NOT_FOUND, "Lobby not found"))?;
+
+    let taken_slots: HashSet<i32> = lobby.teams.iter().map(|t| t.slot_number).collect();
+    let next_slot = (1..=lobby.no_of_slots)
+        .find(|s| !taken_slots.contains(s))
+        .ok_or_else(|| error_json(StatusCode::BAD_REQUEST, "All slots in this lobby are full"))?;
+
+    let mut team_name = String::new();
+    let mut teammates_raw: Option<String> = None;
+    let mut file_bytes: Option<Vec<u8>> = None;
+    let mut file_content_type = String::new();
+    let mut file_name: Option<String> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| error_json(StatusCode::BAD_REQUEST, format!("Invalid multipart data: {e}")))?
+    {
+        match field.name() {
+            Some("teamName") => {
+                team_name = field
+                    .text()
+                    .await
+                    .map_err(|e| error_json(StatusCode::BAD_REQUEST, format!("Invalid teamName: {e}")))?
+                    .trim()
+                    .to_string();
+            }
+            Some("teammates") => {
+                teammates_raw = Some(
+                    field
+                        .text()
+                        .await
+                        .map_err(|e| error_json(StatusCode::BAD_REQUEST, format!("Invalid teammates: {e}")))?,
+                );
+            }
+            Some("file") => {
+                file_name = field.file_name().map(|s| s.to_string());
+                file_content_type = field.content_type().unwrap_or("").to_string();
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| error_json(StatusCode::BAD_REQUEST, format!("Failed to read file: {e}")))?;
+                if bytes.len() > MAX_PUBLIC_PROOF_BYTES {
+                    return Err(error_json(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Image exceeds 10 MB limit",
+                    ));
+                }
+                if !bytes.is_empty() {
+                    file_bytes = Some(bytes.to_vec());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if team_name.is_empty() {
+        return Err(error_json(StatusCode::BAD_REQUEST, "Team name is required"));
+    }
+
+    let no_of_players = match lobby.lobby_mode {
+        LobbyMode::Solo => 1,
+        LobbyMode::Duo => 2,
+        LobbyMode::Trio => 3,
+        LobbyMode::Squad => 4,
+    };
+
+    let parsed_teammates: Vec<String> = teammates_raw
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default();
+
+    let resolved_teammates: Vec<String> = (0..no_of_players as usize)
+        .map(|idx| {
+            parsed_teammates
+                .get(idx)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("Player {}", idx + 1))
+        })
+        .collect();
+
+    let mut payment_proof_file_url: Option<String> = None;
+    if let Some(bytes) = file_bytes {
+        let cloudinary = state.cloudinary.as_ref().ok_or_else(|| {
+            error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Cloudinary storage is not configured",
+            )
+        })?;
+
+        let ext = extension_for_image(&file_content_type, file_name.as_deref()).ok_or_else(|| {
+            error_json(
+                StatusCode::BAD_REQUEST,
+                "Unsupported image type. Allowed: jpeg, png, webp, gif, avif",
+            )
+        })?;
+
+        let normalized_content_type = match ext {
+            "jpg" => "image/jpeg",
+            "png" => "image/png",
+            "webp" => "image/webp",
+            "gif" => "image/gif",
+            "avif" => "image/avif",
+            _ => "application/octet-stream",
+        };
+
+        let folder = format!("uploads/lobby_{id}");
+        let public_id = Uuid::new_v4().to_string();
+        let upload_filename = file_name.unwrap_or_else(|| format!("{public_id}.{ext}"));
+        let fallback_size = bytes.len() as u64;
+
+        let (stored_path, uploaded_bytes) = cloudinary
+            .upload_authenticated(&folder, &public_id, bytes, upload_filename, normalized_content_type)
+            .await
+            .map_err(|e| error_json(StatusCode::BAD_GATEWAY, e))?;
+
+        let size = if uploaded_bytes > 0 {
+            uploaded_bytes
+        } else {
+            fallback_size
+        };
+
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let record = ImageRecord {
+            id: None,
+            path: stored_path.clone(),
+            content_type: normalized_content_type.to_string(),
+            size,
+            uploaded_by: None,
+            created_at,
+        };
+
+        state
+            .images
+            .insert_one(&record)
+            .await
+            .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+        payment_proof_file_url = Some(stored_path);
+    }
+
+    let new_team = TeamEntry {
+        team_name,
+        slot_number: next_slot,
+        no_of_players,
+        slot_status: SlotStatus::Proccessing,
+        payment_proof_file_url,
+        teammates: resolved_teammates,
+    };
+
+    let mut updated_teams = lobby.teams;
+    updated_teams.push(new_team.clone());
+    updated_teams.sort_by_key(|t| t.slot_number);
+
+    let teams_bson = to_bson(&updated_teams)
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("BSON error: {e}")))?;
+
+    state
+        .lobbies
+        .update_one(doc! { "_id": oid }, doc! { "$set": { "teams": teams_bson } })
+        .await
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    Ok((StatusCode::CREATED, Json(new_team)))
 }
