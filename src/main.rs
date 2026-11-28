@@ -1,7 +1,8 @@
 mod auth;
-mod lobby;
+mod handlers;
 mod models;
-mod storage;
+mod state;
+mod utils;
 
 use std::sync::Arc;
 
@@ -12,9 +13,10 @@ use axum::{
 use mongodb::{bson::doc, options::IndexOptions, Client, IndexModel};
 use serde::Serialize;
 
-use crate::auth::AppState;
-use crate::models::{ImageRecord, Lobby, User};
-use crate::storage::CloudinaryStorage;
+use crate::handlers::{lobby, storage};
+use crate::models::{ImageRecord, Lobby, Organization, User};
+use crate::state::AppState;
+use crate::utils::{cors_layer_from_env, CloudinaryStorage};
 
 #[derive(Serialize)]
 struct HelloResponse {
@@ -43,6 +45,7 @@ async fn main() {
         .default_database()
         .unwrap_or_else(|| client.database("qa"));
     let users = db.collection::<User>("users");
+    let organizations = db.collection::<Organization>("organizations");
     let lobbies = db.collection::<Lobby>("lobbies");
     let images = db.collection::<ImageRecord>("images");
 
@@ -62,6 +65,7 @@ async fn main() {
 
     let state = Arc::new(AppState {
         users,
+        organizations,
         lobbies,
         images,
         cloudinary,
@@ -71,8 +75,10 @@ async fn main() {
     let app = Router::new()
         .route("/hello", get(hello))
         .route("/api/signup", post(auth::signup))
+        .route("/api/organizer-signup", post(auth::organizer_signup))
         .route("/api/login", post(auth::login))
         .route("/api/me", get(auth::me))
+        .route("/api/organization/me", get(auth::my_organization))
         .route("/api/hosts", get(auth::list_hosts).post(auth::create_host))
         .route(
             "/api/lobbies",
@@ -80,6 +86,7 @@ async fn main() {
         )
         .route("/api/images/upload", post(storage::upload_image))
         .route("/api/images/signed-url", get(storage::get_signed_url))
+        .layer(cors_layer_from_env())
         .with_state(state);
 
     let port = std::env::var("PORT").unwrap_or_else(|_| "3000".into());

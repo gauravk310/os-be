@@ -1,67 +1,19 @@
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::State,
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode},
     Json,
 };
-use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
-use mongodb::{bson::doc, Collection};
-use serde::{Deserialize, Serialize};
+use mongodb::bson::{doc, oid::ObjectId};
 
+use crate::auth::{authenticate_user, create_token};
 use crate::models::{
-    AuthResponse, CreateHostRequest, ErrorResponse, ImageRecord, Lobby, LoginRequest, Role,
-    SignupRequest, User, UserPublic,
+    AuthResponse, CreateHostRequest, ErrorResponse, LoginRequest, Organization,
+    OrganizationPublic, OrganizerSignupRequest, Role, SignupRequest, User, UserPublic,
 };
-use crate::storage::CloudinaryStorage;
-
-pub struct AppState {
-    pub users: Collection<User>,
-    pub lobbies: Collection<Lobby>,
-    pub images: Collection<ImageRecord>,
-    pub cloudinary: Option<CloudinaryStorage>,
-    pub jwt_secret: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct Claims {
-    sub: String,
-    email: String,
-    name: String,
-    #[serde(default)]
-    role: Role,
-    exp: usize,
-}
-
-pub(crate) fn error_json(
-    status: StatusCode,
-    msg: impl Into<String>,
-) -> (StatusCode, Json<ErrorResponse>) {
-    (status, Json(ErrorResponse { error: msg.into() }))
-}
-
-fn create_token(user: &User, secret: &str) -> Result<String, jsonwebtoken::errors::Error> {
-    let expiration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as usize
-        + 60 * 60 * 24 * 7; // 7 days
-
-    let claims = Claims {
-        sub: user.id.map(|id| id.to_hex()).unwrap_or_default(),
-        email: user.email.clone(),
-        name: user.name.clone(),
-        role: user.role,
-        exp: expiration,
-    };
-
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-}
+use crate::state::AppState;
+use crate::utils::error_json;
 
 /// POST /api/signup
 pub async fn signup(
@@ -113,6 +65,7 @@ pub async fn signup(
         phone,
         password: hashed_password,
         role: payload.role.unwrap_or_default(),
+        organization_id: None,
         created_by: None,
     };
 
@@ -123,6 +76,131 @@ pub async fn signup(
         .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
 
     new_user.id = insert_res.inserted_id.as_object_id();
+
+    let token = create_token(&new_user, &state.jwt_secret)
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("Token error: {e}")))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(AuthResponse {
+            token,
+            user: UserPublic::from(new_user),
+        }),
+    ))
+}
+
+/// POST /api/organizer-signup
+/// Creates an Organization document and an Organizer User linked via organizationId.
+pub async fn organizer_signup(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<OrganizerSignupRequest>,
+) -> Result<(StatusCode, Json<AuthResponse>), (StatusCode, Json<ErrorResponse>)> {
+    let name = payload.name.trim().to_string();
+    let email = payload.email.trim().to_lowercase();
+    let phone = payload.phone.trim().to_string();
+    let password = payload.password;
+    let org_name = payload.organization_name.trim().to_string();
+    let logo_url = payload
+        .logo_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let instagram = payload
+        .instagram
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if name.is_empty() {
+        return Err(error_json(StatusCode::BAD_REQUEST, "Name is required"));
+    }
+    if email.is_empty() || !email.contains('@') {
+        return Err(error_json(StatusCode::BAD_REQUEST, "Valid email is required"));
+    }
+    if phone.is_empty() {
+        return Err(error_json(
+            StatusCode::BAD_REQUEST,
+            "Phone number is required",
+        ));
+    }
+    if password.len() < 6 {
+        return Err(error_json(
+            StatusCode::BAD_REQUEST,
+            "Password must be at least 6 characters",
+        ));
+    }
+    if org_name.is_empty() {
+        return Err(error_json(
+            StatusCode::BAD_REQUEST,
+            "Organization name is required",
+        ));
+    }
+
+    let existing = state
+        .users
+        .find_one(doc! { "email": &email })
+        .await
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    if existing.is_some() {
+        return Err(error_json(
+            StatusCode::CONFLICT,
+            "An account with this email already exists",
+        ));
+    }
+
+    let hashed_password = bcrypt::hash(&password, bcrypt::DEFAULT_COST)
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("Hash error: {e}")))?;
+
+    let new_org = Organization {
+        id: None,
+        name: org_name,
+        logo_url,
+        instagram,
+        owner_id: None,
+    };
+
+    let org_insert = state
+        .organizations
+        .insert_one(&new_org)
+        .await
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    let org_id = org_insert
+        .inserted_id
+        .as_object_id()
+        .map(|id| id.to_hex())
+        .ok_or_else(|| error_json(StatusCode::INTERNAL_SERVER_ERROR, "Failed to get org id"))?;
+
+    let mut new_user = User {
+        id: None,
+        name,
+        email,
+        phone: Some(phone),
+        password: hashed_password,
+        role: Role::Organizer,
+        organization_id: Some(org_id.clone()),
+        created_by: None,
+    };
+
+    let user_insert = state
+        .users
+        .insert_one(&new_user)
+        .await
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?;
+
+    new_user.id = user_insert.inserted_id.as_object_id();
+
+    if let (Some(org_oid), Some(user_id)) = (
+        org_insert.inserted_id.as_object_id(),
+        new_user.id.map(|id| id.to_hex()),
+    ) {
+        let _ = state
+            .organizations
+            .update_one(
+                doc! { "_id": org_oid },
+                doc! { "$set": { "owner_id": user_id } },
+            )
+            .await;
+    }
 
     let token = create_token(&new_user, &state.jwt_secret)
         .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("Token error: {e}")))?;
@@ -177,34 +255,6 @@ pub async fn login(
     }))
 }
 
-pub(crate) async fn authenticate_user(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<User, (StatusCode, Json<ErrorResponse>)> {
-    let auth_header = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|val| val.to_str().ok())
-        .ok_or_else(|| error_json(StatusCode::UNAUTHORIZED, "Missing Authorization header"))?;
-
-    let token = auth_header
-        .strip_prefix("Bearer ")
-        .ok_or_else(|| error_json(StatusCode::UNAUTHORIZED, "Invalid Authorization scheme"))?;
-
-    let token_data = decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(state.jwt_secret.as_bytes()),
-        &Validation::default(),
-    )
-    .map_err(|_| error_json(StatusCode::UNAUTHORIZED, "Invalid or expired token"))?;
-
-    state
-        .users
-        .find_one(doc! { "email": &token_data.claims.email })
-        .await
-        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
-        .ok_or_else(|| error_json(StatusCode::UNAUTHORIZED, "User not found"))
-}
-
 /// GET /api/me
 pub async fn me(
     State(state): State<Arc<AppState>>,
@@ -212,6 +262,32 @@ pub async fn me(
 ) -> Result<Json<UserPublic>, (StatusCode, Json<ErrorResponse>)> {
     let user = authenticate_user(&state, &headers).await?;
     Ok(Json(UserPublic::from(user)))
+}
+
+/// GET /api/organization/me
+pub async fn my_organization(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Json<OrganizationPublic>, (StatusCode, Json<ErrorResponse>)> {
+    let user = authenticate_user(&state, &headers).await?;
+    let org_id = user.organization_id.ok_or_else(|| {
+        error_json(
+            StatusCode::NOT_FOUND,
+            "No organization linked to this user",
+        )
+    })?;
+
+    let oid = ObjectId::parse_str(&org_id)
+        .map_err(|_| error_json(StatusCode::BAD_REQUEST, "Invalid organization id"))?;
+
+    let org = state
+        .organizations
+        .find_one(doc! { "_id": oid })
+        .await
+        .map_err(|e| error_json(StatusCode::INTERNAL_SERVER_ERROR, format!("DB error: {e}")))?
+        .ok_or_else(|| error_json(StatusCode::NOT_FOUND, "Organization not found"))?;
+
+    Ok(Json(OrganizationPublic::from(org)))
 }
 
 /// GET /api/hosts
@@ -313,6 +389,7 @@ pub async fn create_host(
         phone: Some(phone),
         password: hashed_password,
         role: Role::Host,
+        organization_id: organizer.organization_id.clone(),
         created_by: organizer.id.map(|id| id.to_hex()),
     };
 

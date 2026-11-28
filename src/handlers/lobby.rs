@@ -7,8 +7,10 @@ use axum::{
 };
 use mongodb::bson::doc;
 
-use crate::auth::{authenticate_user, error_json, AppState};
+use crate::auth::authenticate_user;
 use crate::models::{CreateLobbyRequest, ErrorResponse, Lobby, LobbyPublic, Role};
+use crate::state::AppState;
+use crate::utils::error_json;
 
 /// GET /api/lobbies
 pub async fn list_lobbies(
