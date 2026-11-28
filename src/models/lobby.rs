@@ -31,15 +31,6 @@ pub enum SlotStatus {
     Booked,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum PaymentStatus {
-    #[default]
-    #[serde(rename = "PENDING")]
-    Pending,
-    #[serde(rename = "COMPLETED")]
-    Completed,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrizePoolEntry {
     pub position: i32,
@@ -54,12 +45,11 @@ pub struct TeamEntry {
     pub no_of_players: i32,
     #[serde(default)]
     pub slot_status: SlotStatus,
-    #[serde(default)]
-    pub payment_status: PaymentStatus,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        rename = "paymentProoFileURL"
+        rename = "paymentProofFileURL",
+        alias = "paymentProoFileURL"
     )]
     pub payment_proof_file_url: Option<String>,
     #[serde(default)]
