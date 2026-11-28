@@ -84,6 +84,10 @@ async fn main() {
             "/api/lobbies",
             get(lobby::list_lobbies).post(lobby::create_lobby),
         )
+        .route(
+            "/api/lobbies/:id",
+            get(lobby::get_lobby).patch(lobby::update_lobby),
+        )
         .route("/api/images/upload", post(storage::upload_image))
         .route("/api/images/signed-url", get(storage::get_signed_url))
         .layer(cors_layer_from_env())
